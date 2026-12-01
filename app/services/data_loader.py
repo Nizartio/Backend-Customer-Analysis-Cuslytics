@@ -10,8 +10,8 @@ from app.config import settings
 class DatasetManager:
     """
     Singleton Data Manager for CusLytics backend.
-    Loads the UCI Online Retail II reference dataset into memory once,
-    and performs data quality audits, cleaning, and aggregations.
+    Loads the cleaned master, eligible sales, identified-customer transactions,
+    and pre-aggregated RFM datasets once for audits and analytics.
     """
     _raw_df: Optional[pd.DataFrame] = None
     _clean_df: Optional[pd.DataFrame] = None
@@ -23,60 +23,125 @@ class DatasetManager:
     _loaded_at: Optional[str] = None
     
     @classmethod
-    def load_dataset(cls, csv_path: Optional[str] = None):
-        path = csv_path or str(settings.DATA_PATH)
+    def _read_csv(cls, path: str, **kwargs) -> pd.DataFrame:
         if not os.path.exists(path):
             raise FileNotFoundError(f"Dataset file {path} was not found.")
-            
+        with open(path, "rb") as dataset_file:
+            has_utf8_bom = dataset_file.read(3) == b"\xef\xbb\xbf"
+        encoding = "utf-8-sig" if has_utf8_bom else "ISO-8859-1"
+        return pd.read_csv(path, encoding=encoding, **kwargs)
+
+    @classmethod
+    def load_dataset(cls, csv_path: Optional[str] = None):
+        path = csv_path or str(settings.DATA_PATH)
         print(f"[DatasetManager] Loading dataset from {path}...")
-        df = pd.read_csv(path, encoding="ISO-8859-1")
+        df = cls._read_csv(
+            path,
+            dtype={"Invoice": "string", "StockCode": "string"}
+        )
+        sales_df = cls._read_csv(
+            str(settings.SALES_DATA_PATH),
+            dtype={
+                "Invoice": "string",
+                "StockCode": "string",
+                "Customer ID": "string"
+            }
+        )
+        customer_df = cls._read_csv(
+            str(settings.CUSTOMER_RFM_TRANSACTIONS_PATH),
+            usecols=["Invoice", "InvoiceDate", "Customer ID", "Revenue"],
+            dtype={"Invoice": "string", "Customer ID": "string"}
+        )
+        rfm = cls._read_csv(
+            str(settings.CUSTOMER_RFM_PATH),
+            usecols=["Customer ID", "Recency", "Frequency", "Monetary", "SnapshotDate"],
+            dtype={"Customer ID": "string"}
+        )
+
         total_rows = len(df)
-        cls._raw_df = df
-        cls._loaded_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        
+
         # 1. Data Quality Analysis (FR-002, FR-003, FR-004)
         c_inv_mask = df['Invoice'].astype(str).str.startswith('C')
         neg_qty_mask = df['Quantity'] < 0
         zero_price_mask = df['Price'] <= 0
+        invalid_date_mask = pd.to_datetime(df['InvoiceDate'], errors="coerce").isna()
         missing_cust_mask = df['Customer ID'].isnull()
         dup_mask = df.duplicated()
         missing_desc_mask = df['Description'].isnull()
-        
-        # Detect rows excluded from clean sales transactions
-        excluded_mask = c_inv_mask | neg_qty_mask | zero_price_mask
-        clean_df = df[~excluded_mask].copy()
-        
-        # Parse dates & calculate TotalAmount = Quantity * Price (FR-005)
-        clean_df['InvoiceDate'] = pd.to_datetime(clean_df['InvoiceDate'])
-        clean_df['TotalAmount'] = clean_df['Quantity'] * clean_df['Price']
-        
-        cls._clean_df = clean_df
+
+        eligible_sales_mask = (
+            ~c_inv_mask
+            & (df['Quantity'] > 0)
+            & (df['Price'] > 0)
+            & ~invalid_date_mask
+        )
+        if int(eligible_sales_mask.sum()) != len(sales_df):
+            raise ValueError(
+                "sales_transactions.csv row count does not match eligible rows in cleaned_transactions.csv."
+            )
+
+        clean_df = sales_df.rename(columns={"Revenue": "TotalAmount"})
+        clean_df['InvoiceDate'] = pd.to_datetime(clean_df['InvoiceDate'], errors="raise")
+        clean_df['TotalAmount'] = pd.to_numeric(clean_df['TotalAmount'], errors="raise")
+        if clean_df['InvoiceDate'].isna().any() or clean_df['TotalAmount'].isna().any():
+            raise ValueError("sales_transactions.csv contains missing dates or revenue values.")
+        if (
+            clean_df['Invoice'].astype(str).str.startswith('C').any()
+            or (clean_df['Quantity'] <= 0).any()
+            or (clean_df['Price'] <= 0).any()
+        ):
+            raise ValueError("sales_transactions.csv contains rows outside the eligible-sales rules.")
+
+        customer_df = customer_df.rename(
+            columns={"Customer ID": "CustomerID", "Revenue": "TotalAmount"}
+        )
+        customer_df['InvoiceDate'] = pd.to_datetime(customer_df['InvoiceDate'], errors="raise")
+        customer_df['TotalAmount'] = pd.to_numeric(customer_df['TotalAmount'], errors="raise")
+        if customer_df['InvoiceDate'].isna().any() or customer_df['TotalAmount'].isna().any():
+            raise ValueError(
+                "customer_rfm_transactions.csv contains missing dates or revenue values."
+            )
+        if customer_df['CustomerID'].isna().any():
+            raise ValueError("customer_rfm_transactions.csv contains rows without Customer ID.")
+        if len(customer_df) != int(clean_df['Customer ID'].notna().sum()):
+            raise ValueError(
+                "customer_rfm_transactions.csv row count does not match identified sales rows."
+            )
+
+        rfm = rfm.rename(columns={"Customer ID": "CustomerID"})
+        for column in ["Recency", "Frequency", "Monetary"]:
+            rfm[column] = pd.to_numeric(rfm[column], errors="raise")
+        if rfm["CustomerID"].isna().any() or not rfm["CustomerID"].is_unique:
+            raise ValueError("customer_rfm.csv must contain one non-empty row per Customer ID.")
+        if rfm[["Recency", "Frequency", "Monetary"]].isna().any().any():
+            raise ValueError("customer_rfm.csv contains missing RFM feature values.")
+        rfm_snapshot_dates = pd.to_datetime(rfm["SnapshotDate"], errors="raise").dt.normalize().unique()
+        if len(rfm_snapshot_dates) != 1:
+            raise ValueError("customer_rfm.csv must contain one common SnapshotDate.")
+        observation_date = pd.Timestamp(rfm_snapshot_dates[0])
+        max_date = clean_df['InvoiceDate'].max().normalize()
+        if observation_date != max_date + pd.Timedelta(days=1):
+            raise ValueError(
+                "customer_rfm.csv SnapshotDate must be one day after the latest sales transaction."
+            )
+        if set(rfm["CustomerID"]) != set(customer_df["CustomerID"].unique()):
+            raise ValueError(
+                "customer_rfm.csv customer IDs do not match customer_rfm_transactions.csv."
+            )
+
         min_date = clean_df['InvoiceDate'].min()
         max_date = clean_df['InvoiceDate'].max()
-        cls._date_range = {
+        date_range = {
             "start": min_date.strftime("%Y-%m-%d"),
             "end": max_date.strftime("%Y-%m-%d")
         }
-        
-        # 2. Valid customer transactions (with identified Customer ID)
-        cust_clean = clean_df.dropna(subset=['Customer ID']).copy()
-        cust_clean['CustomerID'] = cust_clean['Customer ID'].astype(int).astype(str)
-        cls._customer_clean_df = cust_clean
-        
-        # 3. RFM Computation (FR-009)
-        # Observation date is set to exactly 1 day after the latest transaction
-        cls._observation_date = max_date + pd.Timedelta(days=1)
-        obs_date = cls._observation_date
-        
-        rfm = cust_clean.groupby('CustomerID').agg(
-            Recency=('InvoiceDate', lambda x: int((obs_date - x.max()).days)),
-            Frequency=('Invoice', 'nunique'),
-            Monetary=('TotalAmount', 'sum')
-        ).reset_index()
-        
-        # Round Monetary to 2 decimal places
-        rfm['Monetary'] = rfm['Monetary'].round(2)
+        cls._raw_df = df
+        cls._clean_df = clean_df
+        cls._customer_clean_df = customer_df
         cls._rfm_df = rfm
+        cls._date_range = date_range
+        cls._observation_date = observation_date
+        cls._loaded_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
         
         # 4. Build Data Quality Audit Snapshot
         unidentified_rev = float(clean_df[clean_df['Customer ID'].isnull()]['TotalAmount'].sum())
@@ -181,8 +246,12 @@ class DatasetManager:
                     "details": "Transactions with zero or negative price (samples/technical adjustments) excluded from revenue."
                 },
                 "invalid_dates": {
-                    "count": 0,
-                    "details": "All transaction dates are valid within ISO-8601 range."
+                    "count": int(invalid_date_mask.sum()),
+                    "details": (
+                        f"Found {int(invalid_date_mask.sum())} transaction rows without a valid date."
+                        if invalid_date_mask.any()
+                        else "All transaction dates are valid within ISO-8601 range."
+                    )
                 },
                 "missing_customer_id": {
                     "count": int(missing_cust_mask.sum()),
@@ -232,11 +301,17 @@ class DatasetManager:
                     },
                     {
                         "reason": "Non-positive quantity (<= 0)",
-                        "affectedRows": int((neg_qty_mask & ~c_inv_mask).sum())
+                        "affectedRows": int(((df['Quantity'] <= 0) & ~c_inv_mask).sum())
                     },
                     {
                         "reason": "Invalid price (<= 0)",
-                        "affectedRows": int((zero_price_mask & ~neg_qty_mask & ~c_inv_mask).sum())
+                        "affectedRows": int((zero_price_mask & (df['Quantity'] > 0) & ~c_inv_mask).sum())
+                    },
+                    {
+                        "reason": "Invalid invoice date",
+                        "affectedRows": int(
+                            (invalid_date_mask & (df['Quantity'] > 0) & (df['Price'] > 0) & ~c_inv_mask).sum()
+                        )
                     }
                 ],
                 "rules": [
@@ -423,8 +498,8 @@ class DatasetManager:
                     "uniqueInvoices": int(row['uniqueInvoices'])
                 })
                 
-        effective_start = start_date or cls._date_range.get("start", "2009-12-01")
-        effective_end = end_date or cls._date_range.get("end", "2010-12-09")
+        effective_start = start_date or cls._date_range.get("start", "")
+        effective_end = end_date or cls._date_range.get("end", "")
         effective_country = country or "All Countries"
         
         return {
@@ -660,7 +735,7 @@ class DatasetManager:
                 }
 
         if not cls.is_ready():
-            cls.load_dataset(str(settings.DATA_PATH))
+            cls.load_dataset()
 
         exact_size_match = (file_size is None) or (expected_size is None) or (int(file_size) == int(expected_size))
 

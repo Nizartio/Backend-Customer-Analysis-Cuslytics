@@ -13,14 +13,21 @@ from app.api.v1.router import api_router
 async def lifespan(app: FastAPI):
     print(f"[{settings.PROJECT_NAME}] Starting application...")
     try:
-        # 1. Load UCI Online Retail II reference dataset
-        DatasetManager.load_dataset(str(settings.DATA_PATH))
+        # 1. Load the configured cleaned transaction dataset and its derived data files
+        DatasetManager.load_dataset()
         
         # 2. Initialize persistent experiment history store
         ExperimentStore.initialize()
         
-        # 3. If no saved experiments exist, train baseline K=4 experiment
-        if not ExperimentStore.get_latest_experiment_id():
+        # 3. Train a baseline when no experiment exists for the configured dataset
+        latest_id = ExperimentStore.get_latest_experiment_id()
+        latest_evaluation = ExperimentStore.get_evaluation(latest_id) if latest_id else None
+        latest_dataset = (
+            latest_evaluation.get("experiment", {}).get("datasetFile")
+            if latest_evaluation
+            else None
+        )
+        if latest_dataset != settings.DATA_PATH.name:
             print(f"[{settings.PROJECT_NAME}] Preparing baseline K-Means experiment (K=4)...")
             rfm = DatasetManager.get_rfm_data()
             date_range = DatasetManager.get_date_range()

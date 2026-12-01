@@ -14,7 +14,7 @@ def generate_action_recommendations(
     while explicitly stating limitations due to the absence of cost/campaign data.
     """
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    period = date_range or {"start": "2009-12-01", "end": "2010-12-09"}
+    period = date_range or {}
     recommendations = []
     
     if df_clustered is not None and 'Cluster' in df_clustered.columns:

@@ -76,6 +76,12 @@ class DatasetUploadTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 413)
 
+    def test_status_reports_configured_dataset_filename(self):
+        response = self.client.get("/api/v1/dataset/status")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["filename"], self.reference_path.name)
+
 
 if __name__ == "__main__":
     unittest.main()

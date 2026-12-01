@@ -15,6 +15,7 @@ __pycache__/
 *.csv
 Year 2009-2010.csv
 **/data/*.csv
+**/data/*.xlsx
 
 # Runtime experiment history
 storage/experiments.json

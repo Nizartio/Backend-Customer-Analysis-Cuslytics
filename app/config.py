@@ -8,7 +8,10 @@ class Settings(BaseModel):
     API_V1_STR: str = "/api/v1"
     
     BASE_DIR: Path = Path(__file__).resolve().parent.parent
-    DATA_PATH: Path = BASE_DIR / "data" / "Year 2009-2010.csv"
+    DATA_PATH: Path = BASE_DIR / "data" / "cleaned_transactions.csv"
+    SALES_DATA_PATH: Path = BASE_DIR / "data" / "sales_transactions.csv"
+    CUSTOMER_RFM_TRANSACTIONS_PATH: Path = BASE_DIR / "data" / "customer_rfm_transactions.csv"
+    CUSTOMER_RFM_PATH: Path = BASE_DIR / "data" / "customer_rfm.csv"
     STORAGE_DIR: Path = BASE_DIR / "storage"
     EXPERIMENTS_FILE: Path = STORAGE_DIR / "experiments.json"
     

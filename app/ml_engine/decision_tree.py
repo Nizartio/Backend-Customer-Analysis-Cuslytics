@@ -11,8 +11,7 @@ def evaluate_decision_tree_feasibility(customer_clean_df: pd.DataFrame) -> Dict[
     
     Evaluation criteria:
     1. Temporal Split: Prevents data leakage.
-       Observation Window (Features): 2009-12-01 to 2010-08-31
-       Prediction Window (Target): 2010-09-01 to 2010-12-09 (next 100 days)
+       Prediction Window (Target): the final 100 calendar days in the dataset.
     2. Baseline Comparison: Zero-R (Majority Class) vs Decision Tree Model.
     3. Evaluation Metrics: Accuracy, Precision, Recall, F1-Score.
     """
@@ -27,8 +26,8 @@ def evaluate_decision_tree_feasibility(customer_clean_df: pd.DataFrame) -> Dict[
     df = customer_clean_df.copy()
     df['InvoiceDate'] = pd.to_datetime(df['InvoiceDate'])
     
-    # Temporal cutoff date: September 1, 2010
-    split_date = pd.to_datetime("2010-09-01")
+    prediction_end = df['InvoiceDate'].max().normalize()
+    split_date = prediction_end - pd.Timedelta(days=99)
     obs_date_train = split_date
     
     train_tx = df[df['InvoiceDate'] < split_date]
@@ -89,12 +88,12 @@ def evaluate_decision_tree_feasibility(customer_clean_df: pd.DataFrame) -> Dict[
         {
             "criterion": "Clear & Operational Repeat Purchase Target Definition",
             "met": True,
-            "evidence": "Target is defined as a repeat transaction within a 100-day window (September–December 2010)."
+            "evidence": f"Target is defined as a repeat transaction in the final 100-day window ({split_date:%Y-%m-%d} to {prediction_end:%Y-%m-%d})."
         },
         {
             "criterion": "Valid Temporal Split Without Data Leakage",
             "met": True,
-            "evidence": "RFM features are computed strictly using data prior to September 1, 2010."
+            "evidence": f"RFM features are computed strictly using data prior to {split_date:%Y-%m-%d}."
         },
         {
             "criterion": "Class Balance Assessment",
@@ -115,8 +114,8 @@ def evaluate_decision_tree_feasibility(customer_clean_df: pd.DataFrame) -> Dict[
         "status": "evaluated",
         "sampleSize": total_samples,
         "splitDetails": {
-            "featureObservationEnd": "2010-08-31",
-            "predictionWindow": "2010-09-01 to 2010-12-09"
+            "featureObservationEnd": (split_date - pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
+            "predictionWindow": f"{split_date:%Y-%m-%d} to {prediction_end:%Y-%m-%d}"
         },
         "classDistribution": {
             "repeatPurchase": positive_count,

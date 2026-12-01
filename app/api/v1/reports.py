@@ -93,12 +93,22 @@ def _build_report_payload(
     elif report_type in ["kmeans-segmentation", "model-evaluation"]:
         exp_id = experiment_id or ExperimentStore.get_latest_experiment_id()
         if not exp_id:
-            res = execute_kmeans_pipeline(DatasetManager.get_rfm_data(), k=4, random_seed=42)
+            res = execute_kmeans_pipeline(
+                DatasetManager.get_rfm_data(),
+                k=4,
+                random_seed=42,
+                date_range=DatasetManager.get_date_range()
+            )
             eval_data = res["evaluation"]
         else:
             eval_data = ExperimentStore.get_evaluation(exp_id)
             if not eval_data:
-                res = execute_kmeans_pipeline(DatasetManager.get_rfm_data(), k=4, random_seed=42)
+                res = execute_kmeans_pipeline(
+                    DatasetManager.get_rfm_data(),
+                    k=4,
+                    random_seed=42,
+                    date_range=DatasetManager.get_date_range()
+                )
                 eval_data = res["evaluation"]
                 
         clusters = eval_data.get("clusters", [])

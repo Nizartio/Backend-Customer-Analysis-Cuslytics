@@ -105,7 +105,12 @@ def get_model_evaluation(
             # If no experiment exists yet, automatically train a baseline K=4 experiment
             if not DatasetManager.is_ready():
                 raise DatasetNotReadyException()
-            res = execute_kmeans_pipeline(DatasetManager.get_rfm_data(), k=4, random_seed=42)
+            res = execute_kmeans_pipeline(
+                DatasetManager.get_rfm_data(),
+                k=4,
+                random_seed=42,
+                date_range=DatasetManager.get_date_range()
+            )
             return res["evaluation"]
         experiment_id = latest_id
         

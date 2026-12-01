@@ -3,6 +3,7 @@ from typing import Optional
 from fastapi import APIRouter, File, HTTPException, UploadFile
 from pydantic import BaseModel
 from app.services.data_loader import DatasetManager
+from app.config import settings
 from app.core.exceptions import DatasetNotReadyException
 from app.schemas.dataset import DataQualitySnapshot
 
@@ -23,7 +24,7 @@ def get_dataset_status():
     date_range = DatasetManager.get_date_range()
     
     return {
-        "filename": "Year 2009-2010.csv",
+        "filename": settings.DATA_PATH.name,
         "status": "ready",
         "cleanTransactionsCount": len(clean),
         "uniqueCustomersCount": len(rfm),

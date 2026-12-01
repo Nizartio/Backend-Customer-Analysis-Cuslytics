@@ -9,6 +9,7 @@ from sklearn.metrics import silhouette_score
 
 from app.services.experiment_store import ExperimentStore
 from app.ml_engine.rules import generate_action_recommendations
+from app.config import settings
 
 def execute_kmeans_pipeline(
     rfm_df: pd.DataFrame,
@@ -118,6 +119,7 @@ def execute_kmeans_pipeline(
         "randomSeed": random_seed,
         "preprocessingVersion": "1.0.0 (Log1p + StandardScaler)",
         "status": "succeeded",
+        "datasetFile": settings.DATA_PATH.name,
         "primaryMetric": {
             "label": "Inertia",
             "value": round(inertia, 2)
@@ -137,7 +139,8 @@ def execute_kmeans_pipeline(
             "status": "succeeded",
             "preprocessingVersion": "1.0.0",
             "customersEvaluated": total_customers,
-            "clusterCount": k
+            "clusterCount": k,
+            "datasetFile": settings.DATA_PATH.name
         },
         "metrics": {
             "inertia": round(inertia, 2),
@@ -152,7 +155,7 @@ def execute_kmeans_pipeline(
     recommendations = generate_action_recommendations(
         df_clustered=df_clustered,
         experiment_id=exp_id,
-        date_range=date_range or {"start": "2009-12-01", "end": "2010-12-09"}
+        date_range=date_range
     )
     
     # Save to persistent store (NFR-04, NFR-06, FR-015)
