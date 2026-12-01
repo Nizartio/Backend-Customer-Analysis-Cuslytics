@@ -16,6 +16,9 @@ __pycache__/
 Year 2009-2010.csv
 **/data/*.csv
 
+# Runtime experiment history
+storage/experiments.json
+
 # Node Modules Frontend                                                                                                                                                                          
 node_modules/
 dist/

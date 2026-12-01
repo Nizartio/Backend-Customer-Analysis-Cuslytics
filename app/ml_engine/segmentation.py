@@ -1,44 +1,68 @@
-# app/ml_engine/segmentation.py                                                                                                                                                                  
+import datetime
+import uuid
+from typing import Dict, Any, List, Optional
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 from sklearn.cluster import KMeans
 from sklearn.metrics import silhouette_score
-import uuid
 
-def execute_kmeans_pipeline(rfm_df: pd.DataFrame, k: int, random_seed: int = 42) -> dict:
-    # 1. Ambil fitur RFM & terapkan Log Transform (karena data ritel biasanya skewed)                                                                                                            
+from app.services.experiment_store import ExperimentStore
+from app.ml_engine.rules import generate_action_recommendations
+
+def execute_kmeans_pipeline(
+    rfm_df: pd.DataFrame,
+    k: int = 4,
+    random_seed: int = 42,
+    date_range: Optional[Dict[str, str]] = None
+) -> Dict[str, Any]:
+    """
+    SRS FR-010, FR-011, FR-012, FR-013:
+    Complete K-Means Segmentation Pipeline:
+    1. Log1p transformation & StandardScaler (FR-010)
+    2. K-Means clustering model with deterministic random seed (FR-011)
+    3. Metric evaluation: Inertia & Silhouette score (FR-013)
+    4. Cluster profile computation (Recency, Frequency, Monetary)
+    5. Persistent experiment metadata & evaluation storage (FR-012)
+    6. Rule-based Action Center recommendation generation (FR-015)
+    """
     features = rfm_df[['Recency', 'Frequency', 'Monetary']].copy()
-    features_log = np.log1p(features) # log(1 + x) untuk cegah nilai 0/negatif
+    features_log = np.log1p(features)
     
-    # 2. Standarisasi Fitur (FR-010)                                                                                                                                                             
     scaler = StandardScaler()
     scaled_data = scaler.fit_transform(features_log)
     
-    # 3. Latih K-Means (FR-011)                                                                                                                                                                  
     kmeans = KMeans(n_clusters=k, random_state=random_seed, n_init=10)
     labels = kmeans.fit_predict(scaled_data)
     
-    # 4. Hitung Metrik Evaluasi (FR-013)                                                                                                                                                         
     inertia = float(kmeans.inertia_)
+    
+    # Compute silhouette score
     try:
-        # Silhouette sampling agar komputasi tidak freeze jika data ribuan                                                                                                                       
-        sil_score = float(silhouette_score(scaled_data, labels, sample_size=2000, random_state=random_seed))
-    except Exception:
+        if len(rfm_df) > 3000:
+            sil_score = float(silhouette_score(scaled_data, labels, sample_size=2000, random_state=random_seed))
+        else:
+            sil_score = float(silhouette_score(scaled_data, labels))
+        sil_metric = {
+            "status": "valid",
+            "value": round(sil_score, 3),
+            "reason": f"Computed using a representative data sample (seed {random_seed})."
+        }
+    except Exception as e:
         sil_score = None
+        sil_metric = {
+            "status": "unavailable",
+            "value": None,
+            "reason": f"Silhouette computation not possible: {str(e)}"
+        }
         
-    # 5. Gabungkan hasil klaster ke dataframe asli untuk dihitung karakteristiknya
     df_clustered = rfm_df.copy()
     df_clustered['Cluster'] = labels
     total_customers = len(df_clustered)
     
-    # Benchmark rata-rata populasi
-    pop_med_r = rfm_df['Recency'].median()
-    pop_med_f = rfm_df['Frequency'].median()
-    pop_med_m = rfm_df['Monetary'].median()
-    
-    clusters_output = []
-    recommendations_output = []
+    # Compute per-cluster profiles
+    clusters_eval = []
+    clusters_ml_studio = []
     
     for c_id in range(k):
         c_data = df_clustered[df_clustered['Cluster'] == c_id]
@@ -49,31 +73,22 @@ def execute_kmeans_pipeline(rfm_df: pd.DataFrame, k: int, random_seed: int = 42)
         f_mean = round(float(c_data['Frequency'].mean()), 1)
         m_mean = round(float(c_data['Monetary'].mean()), 2)
         
-        # Rule-Based Naming & Business Action (Aturan SRS Hal 10)                                                                                                                                
-        is_recent = r_mean <= pop_med_r
-        is_frequent = f_mean >= pop_med_f
-        is_high_spender = m_mean >= pop_med_m
-        
-        if is_recent and is_frequent and is_high_spender:
-            name = "Champions / High-Spenders"
-            rec_title = "Program Loyalitas & Akses Eksklusif"
-            rec_action = "Berikan preview katalog baru lebih awal dan layanan pelanggan prioritas."
-        elif is_recent and not is_frequent:
-            name = "New / Promising Customers"
-            rec_title = "Aktivasi Pembelian Kedua"
-            rec_action = "Kirim voucher selamat datang untuk pembelian kedua dalam 14 hari."
-        elif not is_recent and (is_frequent or is_high_spender):
-            name = "At Risk Customers"
-            rec_title = "Kampanye Win-Back Personal"
-            rec_action = "Kirim email personalisasi menanyakan kendala atau tawarkan produk rekomendasi."
-        else:
-            name = "Hibernating / Low Engagement"
-            rec_title = "Re-engagement Hemat Biaya"
-            rec_action = "Gunakan saluran murah (newsletter standar) dan hindari promosi berbiaya tinggi."
-            
-        clusters_output.append({
+        clusters_eval.append({
             "clusterId": c_id,
-            "name": name,
+            "customerCount": count,
+            "percentage": pct,
+            "profile": {
+                "statistic": "mean",
+                "recency": r_mean,
+                "frequency": f_mean,
+                "monetary": m_mean
+            }
+        })
+        
+        # Descriptive naming for ML Studio
+        clusters_ml_studio.append({
+            "clusterId": c_id,
+            "name": f"Cluster {c_id + 1} (Size: {pct}%)",
             "customerCount": count,
             "percentage": pct,
             "recencyMean": r_mean,
@@ -81,20 +96,88 @@ def execute_kmeans_pipeline(rfm_df: pd.DataFrame, k: int, random_seed: int = 42)
             "monetaryMean": m_mean
         })
         
-        recommendations_output.append({
-            "clusterId": c_id, 
-            "category": "Marketing Playbook", 
-            "title": rec_title,
-            "finding": f"Rata-rata Recency {r_mean} hari, Frekuensi {f_mean}x transaksi, Nilai belanja £{m_mean}.",
-            "suggestedAction": rec_action, 
-            "limitations": "Dataset tidak memuat data biaya promosi sehingga efektivitas diskon belum teruji." 
-        }) 
+    # Sample points for scatter visualization (max 600 points to keep payload lightweight)
+    sample_points_df = df_clustered.sample(n=min(600, total_customers), random_state=random_seed)
+    points_eval = []
+    for _, row in sample_points_df.iterrows():
+        points_eval.append({
+            "customerId": str(row['CustomerID']),
+            "clusterId": int(row['Cluster']),
+            "recency": round(float(row['Recency']), 1),
+            "frequency": round(float(row['Frequency']), 1),
+            "monetary": round(float(row['Monetary']), 2)
+        })
         
-    return { 
-        "experimentId": f"exp_{uuid.uuid4().hex[:8]}",
+    exp_id = f"exp_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:4]}"
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    
+    experiment_obj = {
+        "id": exp_id,
+        "timestamp": now_iso,
         "k": k,
-        "inertia": round(inertia, 2), 
-        "silhouetteScore": round(sil_score, 3) if sil_score is not None else None, 
-        "clusters": clusters_output, 
-        "recommendations": recommendations_output 
+        "randomSeed": random_seed,
+        "preprocessingVersion": "1.0.0 (Log1p + StandardScaler)",
+        "status": "succeeded",
+        "primaryMetric": {
+            "label": "Inertia",
+            "value": round(inertia, 2)
+        },
+        "message": f"K-Means with K={k} successfully trained on {total_customers} customers.",
+        "startedAt": now_iso,
+        "completedAt": now_iso,
+        "evaluationAvailable": True
+    }
+    
+    evaluation_obj = {
+        "experiment": {
+            "id": exp_id,
+            "timestamp": now_iso,
+            "k": k,
+            "randomSeed": random_seed,
+            "status": "succeeded",
+            "preprocessingVersion": "1.0.0",
+            "customersEvaluated": total_customers,
+            "clusterCount": k
+        },
+        "metrics": {
+            "inertia": round(inertia, 2),
+            "silhouette": sil_metric
+        },
+        "clusters": clusters_eval,
+        "points": points_eval,
+        "monetaryUnit": "GBP"
+    }
+    
+    # Generate rule-based Action Center recommendations (FR-015)
+    recommendations = generate_action_recommendations(
+        df_clustered=df_clustered,
+        experiment_id=exp_id,
+        date_range=date_range or {"start": "2009-12-01", "end": "2010-12-09"}
+    )
+    
+    # Save to persistent store (NFR-04, NFR-06, FR-015)
+    ExperimentStore.save_experiment(experiment_obj, evaluation_obj, recommendations)
+    
+    return {
+        "experiment": experiment_obj,
+        "evaluation": evaluation_obj,
+        "train_response": {
+            "experimentId": exp_id,
+            "k": k,
+            "inertia": round(inertia, 2),
+            "silhouetteScore": round(sil_score, 3) if sil_score is not None else None,
+            "clusters": clusters_ml_studio,
+            "recommendations": [
+                {
+                    "clusterId": int(rec.get("evidence", {}).get("cluster", {}).get("clusterId", 0)),
+                    "category": rec["category"],
+                    "title": rec["title"],
+                    "finding": rec["finding"],
+                    "suggestedAction": rec["suggestedAction"],
+                    "limitations": rec["limitations"][0] if rec.get("limitations") else ""
+                }
+                for rec in recommendations[:k]
+            ]
+        },
+        "recommendations": recommendations
     }

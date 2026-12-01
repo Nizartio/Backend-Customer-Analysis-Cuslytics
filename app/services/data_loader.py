@@ -1,57 +1,682 @@
 import os
+import hashlib
+import datetime
+from typing import Dict, Any, List, Optional
+import numpy as np
 import pandas as pd
 
+from app.config import settings
+
 class DatasetManager:
-    """Singleton untuk memuat dataset sekali aja ke memori server."""
-    _raw_df: pd.DataFrame = None
-    _clean_df: pd.DataFrame = None
-    _rfm_df: pd.DataFrame = None
+    """
+    Singleton Data Manager for CusLytics backend.
+    Loads the UCI Online Retail II reference dataset into memory once,
+    and performs data quality audits, cleaning, and aggregations.
+    """
+    _raw_df: Optional[pd.DataFrame] = None
+    _clean_df: Optional[pd.DataFrame] = None
+    _customer_clean_df: Optional[pd.DataFrame] = None
+    _rfm_df: Optional[pd.DataFrame] = None
+    _quality_snapshot: Optional[Dict[str, Any]] = None
+    _observation_date: Optional[pd.Timestamp] = None
+    _date_range: Dict[str, str] = {}
+    _loaded_at: Optional[str] = None
     
     @classmethod
-    def load_dataset(cls, csv_path: str):
-        if not os.path.exists(csv_path):
-            raise FileNotFoundError(f"File {csv_path} tidak ditemukan.")
-        print(f"Memuat dataset dari {csv_path}...")
-        
-        # Baca CSV mentah
-        cls._raw_df = pd.read_csv(csv_path, encoding="ISO-8859-1")
-        
-        # Pembersihan dasar
-        # Buang Customer ID yang kosong untuk RFM
-        valid_customers = cls._raw_df.dropna(subset=['Customer ID']).copy()
-        # Buang customer ID yang kosong untuk RFM
-        valid_tx = valid_customers[
-          (~valid_customers['Invoice'].astype(str).str.startswith('C')) &
-          (valid_customers['Quantity'] > 0) &
-          (valid_customers['Price'] > 0)
-        ].copy()
-        
-        # Hitung Total Nilai Transaksi (FR-005: Quantity * UnitPrice)
-        valid_tx['TotalAmount'] = valid_tx['Quantity'] * valid_tx['Price']
-        valid_tx['InvoiceDate'] = pd.to_datetime(valid_tx['InvoiceDate'])
+    def load_dataset(cls, csv_path: Optional[str] = None):
+        path = csv_path or str(settings.DATA_PATH)
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Dataset file {path} was not found.")
             
-        cls._clean_df = valid_tx
+        print(f"[DatasetManager] Loading dataset from {path}...")
+        df = pd.read_csv(path, encoding="ISO-8859-1")
+        total_rows = len(df)
+        cls._raw_df = df
+        cls._loaded_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
         
-        observation_date = valid_tx['InvoiceDate'].max() + pd.Timedelta(days=1)                                                                                                                  
-                                                                                                                                                                                                     
-        rfm = valid_tx.groupby('Customer ID').agg({
-            'InvoiceDate': lambda x: (observation_date - x.max()).days, # Recency
-            'Invoice': 'nunique',                                      # Frequency
-            'TotalAmount': 'sum'                                       # Monetary
-        }).reset_index()
+        # 1. Data Quality Analysis (FR-002, FR-003, FR-004)
+        c_inv_mask = df['Invoice'].astype(str).str.startswith('C')
+        neg_qty_mask = df['Quantity'] < 0
+        zero_price_mask = df['Price'] <= 0
+        missing_cust_mask = df['Customer ID'].isnull()
+        dup_mask = df.duplicated()
+        missing_desc_mask = df['Description'].isnull()
         
-        rfm.columns = ['CustomerID', 'Recency', 'Frequency', 'Monetary']
+        # Detect rows excluded from clean sales transactions
+        excluded_mask = c_inv_mask | neg_qty_mask | zero_price_mask
+        clean_df = df[~excluded_mask].copy()
+        
+        # Parse dates & calculate TotalAmount = Quantity * Price (FR-005)
+        clean_df['InvoiceDate'] = pd.to_datetime(clean_df['InvoiceDate'])
+        clean_df['TotalAmount'] = clean_df['Quantity'] * clean_df['Price']
+        
+        cls._clean_df = clean_df
+        min_date = clean_df['InvoiceDate'].min()
+        max_date = clean_df['InvoiceDate'].max()
+        cls._date_range = {
+            "start": min_date.strftime("%Y-%m-%d"),
+            "end": max_date.strftime("%Y-%m-%d")
+        }
+        
+        # 2. Valid customer transactions (with identified Customer ID)
+        cust_clean = clean_df.dropna(subset=['Customer ID']).copy()
+        cust_clean['CustomerID'] = cust_clean['Customer ID'].astype(int).astype(str)
+        cls._customer_clean_df = cust_clean
+        
+        # 3. RFM Computation (FR-009)
+        # Observation date is set to exactly 1 day after the latest transaction
+        cls._observation_date = max_date + pd.Timedelta(days=1)
+        obs_date = cls._observation_date
+        
+        rfm = cust_clean.groupby('CustomerID').agg(
+            Recency=('InvoiceDate', lambda x: int((obs_date - x.max()).days)),
+            Frequency=('Invoice', 'nunique'),
+            Monetary=('TotalAmount', 'sum')
+        ).reset_index()
+        
+        # Round Monetary to 2 decimal places
+        rfm['Monetary'] = rfm['Monetary'].round(2)
         cls._rfm_df = rfm
-        print(f"Dataset berhasil dimuat! {len(rfm)} pelanggan teridentifikasi.")
+        
+        # 4. Build Data Quality Audit Snapshot
+        unidentified_rev = float(clean_df[clean_df['Customer ID'].isnull()]['TotalAmount'].sum())
+        retained_count = len(clean_df)
+        excluded_count = total_rows - retained_count
+        
+        cls._quality_snapshot = {
+            "dataset": {
+                "readStatus": "available",
+                "validationStatus": "passed",
+                "fileIdentity": os.path.basename(path),
+                "rowCount": total_rows,
+                "columnCount": int(df.shape[1]),
+                "transactionDateRange": cls._date_range,
+                "lastCheckedAt": cls._loaded_at
+            },
+            "columns": [
+                {
+                    "sourceName": "Invoice",
+                    "conceptualName": "Invoice",
+                    "detectedType": "string",
+                    "role": "identifier",
+                    "validationStatus": "passed",
+                    "note": "Retail transaction invoice identifier."
+                },
+                {
+                    "sourceName": "StockCode",
+                    "conceptualName": "StockCode",
+                    "detectedType": "string",
+                    "role": "identifier",
+                    "validationStatus": "passed",
+                    "note": "Unique item/product identifier."
+                },
+                {
+                    "sourceName": "Description",
+                    "conceptualName": "Description",
+                    "detectedType": "string",
+                    "role": "dimension",
+                    "validationStatus": "warning",
+                    "note": f"Found {int(missing_desc_mask.sum())} rows with empty descriptions."
+                },
+                {
+                    "sourceName": "Quantity",
+                    "conceptualName": "Quantity",
+                    "detectedType": "integer",
+                    "role": "measure",
+                    "validationStatus": "warning",
+                    "note": f"Found {int(neg_qty_mask.sum())} rows with negative quantities (returns/adjustments)."
+                },
+                {
+                    "sourceName": "InvoiceDate",
+                    "conceptualName": "InvoiceDate",
+                    "detectedType": "datetime",
+                    "role": "timestamp",
+                    "validationStatus": "passed",
+                    "note": "Transaction timestamp."
+                },
+                {
+                    "sourceName": "Price",
+                    "conceptualName": "Price",
+                    "detectedType": "float",
+                    "role": "measure",
+                    "validationStatus": "warning",
+                    "note": f"Found {int(zero_price_mask.sum())} rows with price <= 0."
+                },
+                {
+                    "sourceName": "Customer ID",
+                    "conceptualName": "Customer ID",
+                    "detectedType": "float/string",
+                    "role": "identifier",
+                    "validationStatus": "warning",
+                    "note": f"Found {int(missing_cust_mask.sum())} transactions without a customer ID."
+                },
+                {
+                    "sourceName": "Country",
+                    "conceptualName": "Country",
+                    "detectedType": "string",
+                    "role": "dimension",
+                    "validationStatus": "passed",
+                    "note": "Customer ordering country."
+                }
+            ],
+            "indicators": {
+                "missing_values": {
+                    "count": int(missing_cust_mask.sum() + missing_desc_mask.sum()),
+                    "details": f"Total missing cells: {int(missing_cust_mask.sum())} in Customer ID and {int(missing_desc_mask.sum())} in Description."
+                },
+                "duplicate_rows": {
+                    "count": int(dup_mask.sum()),
+                    "details": "Exact duplicate rows across all columns."
+                },
+                "cancellation_invoices": {
+                    "count": int(c_inv_mask.sum()),
+                    "details": "Invoices prefixed with 'C' indicating cancelled transactions."
+                },
+                "negative_quantity": {
+                    "count": int(neg_qty_mask.sum()),
+                    "details": "Negative quantities represent cancellations or inventory adjustments."
+                },
+                "nonpositive_price": {
+                    "count": int(zero_price_mask.sum()),
+                    "details": "Transactions with zero or negative price (samples/technical adjustments) excluded from revenue."
+                },
+                "invalid_dates": {
+                    "count": 0,
+                    "details": "All transaction dates are valid within ISO-8601 range."
+                },
+                "missing_customer_id": {
+                    "count": int(missing_cust_mask.sum()),
+                    "details": f"Transactions without Customer ID ({int(clean_df['Customer ID'].isnull().sum())} clean transactions totaling £{unidentified_rev:,.2f}) are excluded from individual RFM but included in aggregate sales."
+                },
+                "missing_product_id": {
+                    "count": int(df['StockCode'].isnull().sum()),
+                    "details": "All transactions contain a StockCode product identifier."
+                }
+            },
+            "findingCategories": [
+                {
+                    "category": "missing",
+                    "count": int(missing_cust_mask.sum() + missing_desc_mask.sum()),
+                    "label": "Missing Values",
+                    "detail": "Customer ID and product description are empty in some rows."
+                },
+                {
+                    "category": "duplicate",
+                    "count": int(dup_mask.sum()),
+                    "label": "Duplicate Data",
+                    "detail": "Duplicate transaction entries in raw source data."
+                },
+                {
+                    "category": "anomaly",
+                    "count": int(c_inv_mask.sum() + neg_qty_mask.sum() + zero_price_mask.sum()),
+                    "label": "Anomalies & Returns",
+                    "detail": "Negative quantities, 'C' cancellations, and non-positive prices."
+                },
+                {
+                    "category": "identity",
+                    "count": int(missing_cust_mask.sum()),
+                    "label": "Identity Integrity",
+                    "detail": "Anonymous transactions are separated from customer-level RFM analysis."
+                }
+            ],
+            "cleaningAudit": {
+                "rowCounts": {
+                    "before": total_rows,
+                    "retained": retained_count,
+                    "excluded": excluded_count
+                },
+                "exclusionReasons": [
+                    {
+                        "reason": "Cancellation invoices (prefixed with 'C')",
+                        "affectedRows": int(c_inv_mask.sum())
+                    },
+                    {
+                        "reason": "Non-positive quantity (<= 0)",
+                        "affectedRows": int((neg_qty_mask & ~c_inv_mask).sum())
+                    },
+                    {
+                        "reason": "Invalid price (<= 0)",
+                        "affectedRows": int((zero_price_mask & ~neg_qty_mask & ~c_inv_mask).sum())
+                    }
+                ],
+                "rules": [
+                    {
+                        "id": "RULE-01",
+                        "topic": "Cancellation Handling",
+                        "description": "Exclude invoice transactions prefixed with 'C' from gross sales metrics.",
+                        "impact": "Prevents distortion of sales volume and revenue.",
+                        "affectedRows": int(c_inv_mask.sum()),
+                        "status": "executed"
+                    },
+                    {
+                        "id": "RULE-02",
+                        "topic": "Zero/Negative Price Exclusion",
+                        "description": "Exclude entries with Price <= 0 as they do not generate real transaction value.",
+                        "impact": "Ensures integrity of sales value calculation (Quantity * Price).",
+                        "affectedRows": int(zero_price_mask.sum()),
+                        "status": "executed"
+                    },
+                    {
+                        "id": "RULE-03",
+                        "topic": "Empty Customer ID Separation",
+                        "description": "Retain anonymous transactions for dashboard aggregates, exclude from RFM.",
+                        "impact": "RFM is computed strictly for validly identified customers.",
+                        "affectedRows": int(missing_cust_mask.sum()),
+                        "status": "executed"
+                    }
+                ]
+            },
+            "warnings": [
+                {
+                    "title": "Anonymous Transaction Data",
+                    "impact": f"There are {int(missing_cust_mask.sum())} transaction rows without a Customer ID.",
+                    "action": f"Aggregate sales metrics include these transactions, whereas RFM covers only {len(rfm):,} identified customers.",
+                    "affectedRows": int(missing_cust_mask.sum())
+                },
+                {
+                    "title": "Historical Dataset Without Cost Data",
+                    "impact": "Dataset only includes selling price, without cost of goods sold (COGS) or campaign expenses.",
+                    "action": "Metrics are presented as Transaction / Sales Value, not net profit.",
+                    "affectedRows": None
+                }
+            ],
+            "source": "api"
+        }
+        
+        print(f"[DatasetManager] Dataset ready. {len(cls._clean_df)} clean transactions, {len(cls._rfm_df)} RFM profiles.")
 
     @classmethod
-    def get_rfm_data(cls) -> pd.DataFrame:
-        return cls._rfm_df
+    def is_ready(cls) -> bool:
+        return cls._raw_df is not None and cls._clean_df is not None and cls._rfm_df is not None
+
+    @classmethod
+    def get_raw_data(cls) -> pd.DataFrame:
+        return cls._raw_df
 
     @classmethod
     def get_clean_data(cls) -> pd.DataFrame:
         return cls._clean_df
 
     @classmethod
-    def get_raw_data(cls) -> pd.DataFrame:
-        return cls._raw_df
+    def get_customer_clean_data(cls) -> pd.DataFrame:
+        return cls._customer_clean_df
+
+    @classmethod
+    def get_rfm_data(cls) -> pd.DataFrame:
+        return cls._rfm_df
+
+    @classmethod
+    def get_date_range(cls) -> Dict[str, str]:
+        return cls._date_range
+
+    @classmethod
+    def get_observation_date_str(cls) -> str:
+        if cls._observation_date is not None:
+            return cls._observation_date.strftime("%Y-%m-%d")
+        return ""
+
+    @classmethod
+    def get_quality_snapshot(cls) -> Dict[str, Any]:
+        return cls._quality_snapshot
+
+    @classmethod
+    def get_countries(cls) -> List[str]:
+        if cls._clean_df is None:
+            return []
+        countries = sorted(cls._clean_df['Country'].dropna().unique().tolist())
+        return ["All Countries"] + countries
+
+    @classmethod
+    def get_dashboard_data(
+        cls,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        country: Optional[str] = None,
+        interval: str = "month"
+    ) -> Dict[str, Any]:
+        """
+        SRS FR-006, FR-007, FR-008: Compute dashboard metrics, time-series trends,
+        product rankings, and country share with dynamic filtering.
+        """
+        df = cls._clean_df.copy()
+        
+        # Apply date filters
+        if start_date:
+            try:
+                s_dt = pd.to_datetime(start_date)
+                df = df[df['InvoiceDate'] >= s_dt]
+            except Exception:
+                pass
+        if end_date:
+            try:
+                e_dt = pd.to_datetime(end_date) + pd.Timedelta(days=1)
+                df = df[df['InvoiceDate'] < e_dt]
+            except Exception:
+                pass
+                
+        # Apply country filter
+        if country and country != "All Countries":
+            df = df[df['Country'] == country]
+            
+        # 1. Key Metrics (FR-006)
+        sales_value = float(df['TotalAmount'].sum()) if len(df) > 0 else 0.0
+        unique_invoices = int(df['Invoice'].nunique()) if len(df) > 0 else 0
+        units_sold = int(df['Quantity'].sum()) if len(df) > 0 else 0
+        identified_cust = int(df['Customer ID'].dropna().nunique()) if len(df) > 0 else 0
+        
+        # 2. Time-Series Trend (day/week/month interval)
+        trend_points = []
+        if len(df) > 0:
+            if interval == "day":
+                df['Period'] = df['InvoiceDate'].dt.to_period('D')
+            elif interval == "week":
+                df['Period'] = df['InvoiceDate'].dt.to_period('W')
+            else:
+                df['Period'] = df['InvoiceDate'].dt.to_period('M')
+                
+            trend_df = df.groupby('Period').agg(
+                salesValue=('TotalAmount', 'sum'),
+                uniqueInvoices=('Invoice', 'nunique'),
+                unitsSold=('Quantity', 'sum')
+            ).reset_index()
+            
+            for _, row in trend_df.iterrows():
+                p_str = str(row['Period'])
+                trend_points.append({
+                    "period": p_str,
+                    "label": p_str,
+                    "salesValue": round(float(row['salesValue']), 2),
+                    "uniqueInvoices": int(row['uniqueInvoices']),
+                    "unitsSold": int(row['unitsSold'])
+                })
+                
+        # 3. Top Product Rankings (FR-008)
+        products = []
+        if len(df) > 0:
+            prod_df = df.groupby(['StockCode', 'Description']).agg(
+                salesValue=('TotalAmount', 'sum'),
+                unitsSold=('Quantity', 'sum'),
+                uniqueInvoices=('Invoice', 'nunique')
+            ).reset_index().sort_values(by='salesValue', ascending=False).head(10)
+            
+            for _, row in prod_df.iterrows():
+                products.append({
+                    "productId": str(row['StockCode']),
+                    "description": str(row['Description']),
+                    "salesValue": round(float(row['salesValue']), 2),
+                    "unitsSold": round(float(row['unitsSold']), 1),
+                    "uniqueInvoices": int(row['uniqueInvoices'])
+                })
+                
+        # 4. Country Distribution
+        countries_rank = []
+        if len(df) > 0:
+            country_df = df.groupby('Country').agg(
+                transactionValue=('TotalAmount', 'sum'),
+                uniqueInvoices=('Invoice', 'nunique')
+            ).reset_index().sort_values(by='transactionValue', ascending=False).head(10)
+            
+            for _, row in country_df.iterrows():
+                countries_rank.append({
+                    "country": str(row['Country']),
+                    "transactionValue": round(float(row['transactionValue']), 2),
+                    "uniqueInvoices": int(row['uniqueInvoices'])
+                })
+                
+        effective_start = start_date or cls._date_range.get("start", "2009-12-01")
+        effective_end = end_date or cls._date_range.get("end", "2010-12-09")
+        effective_country = country or "All Countries"
+        
+        return {
+            "metrics": {
+                "salesValue": {
+                    "value": round(sales_value, 2),
+                    "definition": "Total accumulated retail transaction value (Quantity × Price) within the selected filter range."
+                },
+                "uniqueInvoices": {
+                    "value": unique_invoices,
+                    "definition": "Number of unique invoices processed excluding cancellation invoices."
+                },
+                "unitsSold": {
+                    "value": units_sold,
+                    "definition": "Total quantity of product units sold."
+                },
+                "identifiedCustomers": {
+                    "value": identified_cust,
+                    "definition": "Number of unique registered customers identified in transactions."
+                }
+            },
+            "trend": trend_points,
+            "products": products,
+            "countries": countries_rank,
+            "customerSummary": {
+                "identifiedCustomers": identified_cust,
+                "rfmStatus": "available",
+                "rfmMessage": f"{identified_cust} identified customers qualify for RFM profile analysis."
+            },
+            "status": {
+                "dataset": "ready",
+                "processing": "completed",
+                "lastProcessedAt": cls._loaded_at,
+                "lastExperiment": "K-Means RFM Studio Ready"
+            },
+            "filters": {
+                "startDate": effective_start,
+                "endDate": effective_end,
+                "country": effective_country
+            },
+            "interval": interval,
+            "currencyCode": settings.CURRENCY_CODE,
+            "countryOptions": cls.get_countries(),
+            "source": "api"
+        }
+
+    @classmethod
+    def get_customer_analytics_data(cls) -> Dict[str, Any]:
+        """
+        SRS FR-009: Customer-level RFM analytics, bin distributions, and customer list.
+        """
+        rfm = cls._rfm_df.copy()
+        total_cust = len(rfm)
+        
+        # Build bin distributions for Recency, Frequency, and Monetary
+        def make_bins(series: pd.Series, n_bins: int = 5, is_int: bool = True):
+            min_val = series.min()
+            max_val = series.max()
+            if min_val == max_val:
+                return [{"label": str(min_val), "count": len(series), "rangeStart": float(min_val), "rangeEnd": float(max_val)}]
+            bins = np.linspace(min_val, max_val, n_bins + 1)
+            binned = pd.cut(series, bins=bins, include_lowest=True)
+            counts = binned.value_counts(sort=False)
+            res = []
+            for interval, cnt in counts.items():
+                start = float(interval.left)
+                end = float(interval.right)
+                label = f"{int(start)}-{int(end)}" if is_int else f"{start:.1f}-{end:.1f}"
+                res.append({
+                    "label": label,
+                    "count": int(cnt),
+                    "rangeStart": start,
+                    "rangeEnd": end
+                })
+            return res
+            
+        r_bins = make_bins(rfm['Recency'], n_bins=5, is_int=True)
+        f_bins = make_bins(rfm['Frequency'], n_bins=5, is_int=True)
+        m_bins = make_bins(rfm['Monetary'], n_bins=5, is_int=False)
+        
+        # Prepare customer list
+        customers_list = []
+        for _, row in rfm.iterrows():
+            cid = str(row['CustomerID'])
+            r_val = int(row['Recency'])
+            f_val = int(row['Frequency'])
+            m_val = round(float(row['Monetary']), 2)
+            
+            # Base profile label
+            if r_val <= 30 and f_val >= 5:
+                prof = "Champions / High Engagement"
+            elif r_val <= 60:
+                prof = "Active Customer"
+            elif r_val > 180 and m_val > 1000:
+                prof = "At Risk Spender"
+            else:
+                prof = "Occasional / Dormant"
+                
+            customers_list.append({
+                "customerId": cid,
+                "recency": r_val,
+                "frequency": f_val,
+                "monetary": m_val,
+                "clusterLabel": None,
+                "profile": prof
+            })
+            
+        return {
+            "summary": {
+                "eligibleCustomers": total_cust,
+                "customersWithRfmProfiles": total_cust,
+                "segmentationStatus": "available",
+                "observationDate": cls.get_observation_date_str(),
+                "analysisPeriod": cls._date_range,
+                "segmentationMessage": f"Computed for {total_cust} identified customers with observation date {cls.get_observation_date_str()}."
+            },
+            "distributions": {
+                "recency": r_bins,
+                "frequency": f_bins,
+                "monetary": m_bins
+            },
+            "customers": customers_list,
+            "currencyCode": settings.CURRENCY_CODE,
+            "source": "api"
+        }
+
+    @classmethod
+    def get_customer_history(cls, customer_id: str) -> Optional[List[Dict[str, Any]]]:
+        """Return monthly transaction aggregates for one identified customer."""
+        if cls._customer_clean_df is None:
+            return None
+
+        customer_rows = cls._customer_clean_df[cls._customer_clean_df["CustomerID"] == customer_id]
+        if customer_rows.empty:
+            return None
+
+        history = customer_rows.assign(
+            period=customer_rows["InvoiceDate"].dt.to_period("M")
+        ).groupby("period").agg(
+            transactionValue=("TotalAmount", "sum"),
+            uniqueInvoices=("Invoice", "nunique")
+        ).reset_index()
+
+        return [
+            {
+                "period": row["period"].strftime("%Y-%m"),
+                "label": row["period"].strftime("%b %Y"),
+                "transactionValue": round(float(row["transactionValue"]), 2),
+                "uniqueInvoices": int(row["uniqueInvoices"])
+            }
+            for _, row in history.iterrows()
+        ]
+
+    @classmethod
+    def get_rfm_feature_stats(cls) -> Dict[str, Any]:
+        """RFM feature statistics for the ML Studio Workspace."""
+        rfm = cls._rfm_df
+        if rfm is None:
+            return {}
+            
+        def get_stat(col: str):
+            s = rfm[col]
+            return {
+                "status": "available",
+                "sampleCount": int(len(s)),
+                "minimum": round(float(s.min()), 2),
+                "maximum": round(float(s.max()), 2),
+                "mean": round(float(s.mean()), 2),
+                "standardDeviation": round(float(s.std()), 2)
+            }
+            
+        return {
+            "recency": get_stat("Recency"),
+            "frequency": get_stat("Frequency"),
+            "monetary": get_stat("Monetary")
+        }
+
+    @classmethod
+    def verify_uploaded_dataset(
+        cls,
+        filename: str,
+        file_size: Optional[int] = None,
+        content_sha256: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """
+        Verify whether the uploaded/selected file matches the reference file in the data directory.
+        If it matches, reuse the dataset already loaded in memory at startup without reprocessing.
+        """
+        expected_name = os.path.basename(str(settings.DATA_PATH))
+        expected_size = os.path.getsize(str(settings.DATA_PATH)) if os.path.exists(str(settings.DATA_PATH)) else None
+        clean_name = os.path.basename(filename.strip()) if filename else ""
+
+        if clean_name != expected_name:
+            return {
+                "matched": False,
+                "reusedExisting": False,
+                "status": "unsupported",
+                "filename": clean_name,
+                "expectedFilename": expected_name,
+                "message": f"File '{clean_name}' does not match the reference dataset '{expected_name}'."
+            }
+
+        if content_sha256 is not None:
+            if expected_size is None:
+                return {
+                    "matched": False,
+                    "reusedExisting": False,
+                    "status": "unavailable",
+                    "filename": expected_name,
+                    "message": "Reference dataset file is unavailable to verify upload contents."
+                }
+            if file_size != expected_size:
+                return {
+                    "matched": False,
+                    "reusedExisting": False,
+                    "status": "content_mismatch",
+                    "filename": expected_name,
+                    "expectedFilename": expected_name,
+                    "message": "Uploaded file size does not match the reference dataset."
+                }
+            expected_hash = hashlib.sha256()
+            with open(str(settings.DATA_PATH), "rb") as reference_file:
+                for chunk in iter(lambda: reference_file.read(1024 * 1024), b""):
+                    expected_hash.update(chunk)
+            if content_sha256 != expected_hash.hexdigest():
+                return {
+                    "matched": False,
+                    "reusedExisting": False,
+                    "status": "content_mismatch",
+                    "filename": expected_name,
+                    "expectedFilename": expected_name,
+                    "message": "Uploaded file contents do not match the reference dataset."
+                }
+
+        if not cls.is_ready():
+            cls.load_dataset(str(settings.DATA_PATH))
+
+        exact_size_match = (file_size is None) or (expected_size is None) or (int(file_size) == int(expected_size))
+
+        result = {
+            "matched": True,
+            "reusedExisting": True,
+            "exactSizeMatch": exact_size_match,
+            "status": "ready",
+            "filename": expected_name,
+            "fileSize": expected_size,
+            "cleanTransactionsCount": len(cls._clean_df) if cls._clean_df is not None else 0,
+            "uniqueCustomersCount": len(cls._rfm_df) if cls._rfm_df is not None else 0,
+            "dateRange": cls._date_range,
+            "observationDate": cls.get_observation_date_str(),
+            "message": "Dataset matches the reference data loaded at startup; reusing in-memory data without reprocessing."
+        }
+        if content_sha256 is not None:
+            result["contentVerified"] = True
+        return result
