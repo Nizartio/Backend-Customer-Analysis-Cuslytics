@@ -8,3 +8,5 @@ The backend expects these local CSV files in this directory:
 - `customer_rfm.csv` — pre-aggregated customer RFM features used by customer analytics and K-Means.
 
 The datasets and generated cleaning logs are intentionally excluded from Git. Obtain them from the project data owner and place the four CSVs here before starting the backend.
+
+The backend's `GET /api/v1/status` endpoint reports whether each required CSV is present. If any are missing, its response lists the filenames and instructs the user to obtain them and put them in this `data/` directory.
